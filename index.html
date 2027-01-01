@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-RB4HzawK0C/5XbRMGNQunTGLQ/mCDfRP/YaD1IJf2Hc=' blob:; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>열기</title>
+<style>
+body { margin: 0; min-height: 100vh; display: grid; place-content: center; font: 16px/1.5 system-ui, sans-serif; }
+form { display: grid; gap: 12px; width: min(280px, 90vw); }
+input, button { font: inherit; }
+input[type="password"], button { padding: 8px 10px; }
+p { margin: 0; min-height: 1.5em; }
+</style>
+</head>
+<body>
+<form>
+  <label for="word">비밀번호</label>
+  <input type="password" id="word" autocomplete="current-password" required>
+  <label><input type="checkbox" id="keep"> 이 기기에서 기억하기</label>
+  <button>열기</button>
+  <p id="note" role="status"></p>
+</form>
+<script>
+(() => {
+  const $ = (selector) => document.querySelector(selector);
+  const utf8 = (text) => new TextEncoder().encode(text);
+  const form = $("form"), note = $("#note");
+  let meta, key, listing;
+
+  const getMeta = async () => (await fetch(`v.json?${Date.now()}`, { cache: "no-store" })).json();
+
+  async function unseal(name, aad) {
+    const response = await fetch(`f/${name}`);
+    if (!response.ok) throw Object.assign(new Error(`${response.status}`), { gone: true });
+    const sealed = await response.arrayBuffer();
+    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: sealed.slice(0, 12), additionalData: utf8(aad) }, key, sealed.slice(12));
+    return new Response(new Blob([plain]).stream().pipeThrough(new DecompressionStream("gzip"))).text();
+  }
+  const read = (path) => (listing[path] ? unseal(listing[path][0], path) : "");
+
+  function patch(a, [how, x, y, z]) {
+    if (how === "=") return x;
+    if (how === "r") return a.slice(x, x + y).concat(z);
+    if (how === "l") return a.map((v, i) => (x[i] ? patch(v, x[i]) : v));
+    const out = { ...a };
+    for (const k in x) out[k] = patch(out[k], x[k]);
+    for (const k of y) delete out[k];
+    return out;
+  }
+
+  globalThis.unlock = async (path) => {
+    if (!listing[path]) throw new Error(path);
+    try {
+      const [base, change] = listing[path], text = await unseal(base, path);
+      const value = JSON.parse(text.slice(text.indexOf('"]=') + 3));
+      return change ? patch(value, JSON.parse(await unseal(change, `${path}\n${base}`))) : value;
+    } catch (error) {
+      if (error.gone && (await getMeta()).m !== meta.m) location.reload();
+      throw error;
+    }
+  };
+
+  const run = (text) => new Promise((done) => {
+    const src = URL.createObjectURL(new Blob([text], { type: "text/javascript" }));
+    const after = () => { URL.revokeObjectURL(src); done(); };
+    document.body.append(Object.assign(document.createElement("script"), { src, onload: after, onerror: after }));
+  });
+
+  async function start() {
+    const page = new DOMParser().parseFromString(await read("index.html"), "text/html");
+    const all = (selector, attribute) => Promise.all([...page.querySelectorAll(selector)].map((node) => read(node.getAttribute(attribute))));
+    const [styles, scripts] = await Promise.all([all('link[rel="stylesheet"]', "href"), all("script[src]", "src")]);
+    page.querySelectorAll("script").forEach((node) => node.remove());
+    document.title = page.title;
+    $("style").remove();
+    document.head.append(...styles.map((text) => Object.assign(document.createElement("style"), { textContent: text })));
+    document.body.replaceChildren(...page.body.childNodes);
+    for (const text of scripts) await run(text);
+  }
+
+  async function opens() {
+    try {
+      listing = JSON.parse(await unseal(meta.m, "manifest"));
+      return true;
+    } catch (error) {
+      if (error.name === "OperationError") return false;
+      throw error;
+    }
+  }
+
+  const store = (mode, act) => new Promise((done, fail) => {
+    const opening = indexedDB.open(`k:${location.pathname}`, 1);
+    opening.onupgradeneeded = () => opening.result.createObjectStore("k");
+    opening.onerror = () => fail(opening.error);
+    opening.onsuccess = () => {
+      const trans = opening.result.transaction("k", mode), request = act(trans.objectStore("k"));
+      trans.oncomplete = () => { opening.result.close(); done(request.result); };
+      trans.onerror = () => fail(trans.error);
+    };
+  });
+  const forget = () => store("readwrite", (s) => s.delete("k")).catch(() => {});
+
+  const failed = (error) => {
+    console.error(error);
+    note.textContent = "열 수 없어요. 새로 고쳐 주세요.";
+    form.querySelector("button").disabled = false;
+  };
+
+  const ready = (async () => {
+    if (location.hash === "#forget") {
+      await forget();
+      history.replaceState(null, "", location.pathname);
+    }
+    meta = await getMeta();
+    const saved = await store("readonly", (s) => s.get("k")).catch(() => null);
+    if (saved?.salt === meta.salt) {
+      key = saved.key;
+      if (await opens()) return start();
+      await forget();
+    }
+    $("#word")?.focus();
+  })().catch(failed);
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = form.querySelector("button"), word = $("#word");
+    button.disabled = true;
+    note.textContent = "여는 중…";
+    try {
+      await ready;
+      meta = await getMeta();
+      const secret = await crypto.subtle.importKey("raw", utf8(word.value.normalize("NFC")), "PBKDF2", false, ["deriveKey"]);
+      const salt = Uint8Array.from(atob(meta.salt), (c) => c.charCodeAt(0));
+      key = await crypto.subtle.deriveKey({ name: "PBKDF2", salt, iterations: meta.n, hash: "SHA-256" }, secret,
+        { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+      if (!(await opens())) {
+        note.textContent = "비밀번호가 달라요.";
+        button.disabled = false;
+        word.select();
+        return;
+      }
+      if ($("#keep").checked) await store("readwrite", (s) => s.put({ salt: meta.salt, key }, "k")).catch(() => {});
+      else await forget();
+      word.value = "";
+      await start();
+    } catch (error) {
+      failed(error);
+    }
+  });
+})();
+</script>
+</body>
+</html>
